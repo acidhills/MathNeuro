@@ -17,6 +17,7 @@ parser.add_argument('--calibration_dataset_names', nargs='+', help="desired name
 parser.add_argument('--num_samples', help="desired number of samples for calculating task specific parameters", type = int, default = 500)
 parser.add_argument('--train_lm_eval_task', help="if your training dataset is an Eleuther AI LM Evaluation Harness task, specify the associated task for the test set.", type = str, default = None)
 parser.add_argument('--proportion', help="desired proportion of top parameters to calculate", type = float, default = None)
+parser.add_argument('--multi_dataset_mode', help="if enabled, combines all calibration datasets to preserve neurons important for ANY anchor dataset while pruning math-specific neurons", action="store_true")
 args = parser.parse_args()
 from transformers import AutoTokenizer, AutoModelForCausalLM
 import torch
@@ -357,6 +358,42 @@ def scale(good_params, factor):
         prune_params[k] = keep_indices + (good_indices*factor)
     return prune_params
 
+def combine_calibration_masks(calibration_masks_list):
+    """
+    Combines multiple calibration dataset masks using logical AND.
+    This preserves neurons that are important for ANY calibration dataset.
+
+    In the mask format used by find_good_params with prune=True:
+    - 0 means "important parameter"
+    - 1 means "unimportant parameter"
+
+    We want combined mask to have:
+    - 0 if parameter is important (0) for at least one dataset
+    - 1 only if parameter is unimportant (1) for ALL datasets
+
+    Args:
+        calibration_masks_list: List of mask dictionaries from different calibration datasets
+
+    Returns:
+        combined_mask: Dictionary with combined masks (0 = important, 1 = unimportant)
+    """
+    if not calibration_masks_list:
+        return {}
+
+    combined_mask = {}
+    # Initialize with ones (unimportant)
+    for k in calibration_masks_list[0].keys():
+        combined_mask[k] = torch.ones_like(calibration_masks_list[0][k])
+
+    # Combine using element-wise minimum (logical AND for binary values)
+    # If any mask has 0 (important), the result will be 0 (important)
+    # Only if all masks have 1 (unimportant), the result will be 1 (unimportant)
+    for mask_dict in calibration_masks_list:
+        for k, v in mask_dict.items():
+            combined_mask[k] = torch.minimum(combined_mask[k], v)
+
+    return combined_mask
+
 num_samples = args.num_samples
 num_repeats = 5
 if args.proportion is None:
@@ -364,10 +401,18 @@ if args.proportion is None:
 if args.proportion is not None:
     good_percents = [args.proportion]
 scalar = args.scalar
-for dataset in dataset_list:
+
+# Multi-dataset mode: process all calibration datasets together
+if args.multi_dataset_mode:
+    print(f"Running in multi-dataset mode: combining {len(dataset_list)} calibration datasets")
     for repeat in range(0, num_repeats):
         sampled_train = train.sample(n = num_samples, replace = True)
-        sampled_comparison = dataset.sample(n = num_samples, replace = True)
+
+        # Sample from all calibration datasets
+        sampled_calibration_datasets = []
+        for dataset in dataset_list:
+            sampled_calibration_datasets.append(dataset.sample(n = num_samples, replace = True))
+
         for good_percent in good_percents:
             model = AutoModelForCausalLM.from_pretrained(args.model, device_map="auto", torch_dtype=torch.bfloat16)
             torch.cuda.empty_cache()
@@ -385,26 +430,40 @@ for dataset in dataset_list:
                     magnitude[name] = modified_output.detach()  # Store the modified output
                 # Return the hook function
                 return hook
-            
+
             for name, module in model.named_modules():
                 if (isinstance(module, (nn.Linear))):
                     hook_fn = getActivation(name)  # Get the hook function
                     module.register_forward_hook(hook_fn)  # Register the hook function
+
+            # Calculate math-specific parameters
             good_params = find_good_params(model, sampled_train, keep_ratio=good_percent, prune = True, largest = True, num_samples = num_samples)
             torch.cuda.empty_cache()
-            if 'Bad' in dataset.name:    
-                comparison_params = find_params(model, sampled_comparison, keep_ratio=good_percent, prune = True, largest = True, num_samples = num_samples)
-            else:
-                comparison_params = find_good_params(model, sampled_comparison, keep_ratio=good_percent, prune = True, largest = True, num_samples = num_samples)
 
-            prune_params = prune(comparison_params, good_params, scalar, return_good = True)
+            # Calculate masks for all calibration datasets
+            calibration_masks = []
+            for dataset, sampled_comparison in zip(dataset_list, sampled_calibration_datasets):
+                if 'Bad' in dataset.name:
+                    comparison_params = find_params(model, sampled_comparison, keep_ratio=good_percent, prune = True, largest = True, num_samples = num_samples)
+                else:
+                    comparison_params = find_good_params(model, sampled_comparison, keep_ratio=good_percent, prune = True, largest = True, num_samples = num_samples)
+                calibration_masks.append(comparison_params)
+
+            # Combine all calibration masks (preserve neurons important for ANY calibration dataset)
+            combined_calibration_mask = combine_calibration_masks(calibration_masks)
+
+            # Prune only math-specific neurons not important for any calibration dataset
+            prune_params = prune(combined_calibration_mask, good_params, scalar, return_good = True)
+
             del good_params
-            del comparison_params
+            del calibration_masks
+            del combined_calibration_mask
+
             for key, tensor in prune_params.items():
                 device = model.state_dict()[key].device
                 tensor = tensor.to(device)
                 model.state_dict()[key]*=tensor
-                
+
             del prune_params
             def remove_hooks(model):
                 # Function to remove all hooks
@@ -413,8 +472,10 @@ for dataset in dataset_list:
                     if hasattr(module, "_forward_hooks") and len(module._forward_hooks) > 0:
                         # Remove all forward hooks
                         module._forward_hooks.clear()
-        
+
             remove_hooks(model)
+
+            # Evaluation code
             if 'sgsm' in args.train_dataset:
                 prune_solve = []
                 prune_code = []
@@ -426,7 +487,7 @@ for dataset in dataset_list:
                     final_question = val.iloc[i]['question']
                     final_answer = val.iloc[i]['answer']
                     final_prompt = f"""Instruct: {final_question} Let's write a Python program.\nOutput:"""
-    
+
                     for j in range(0, 8):
                         question = train['question'].iloc[j]
                         questions.append(question)
@@ -434,13 +495,12 @@ for dataset in dataset_list:
                         prompt = f"""Instruct: {question} Let's write a Python program.\nOutput:\n{answer}"""
                         if prompt not in prompts:
                             prompts.append(prompt)
-    
+
                     prompts.append(final_prompt)
                     formatted_prompt = "\n\n".join(prompts)
-                    #Query the model 
+                    #Query the model
                     inputs = tokenizer.encode(formatted_prompt, return_tensors="pt").to(model.device)
                     model_answer = None
-                    #output = model.generate(inputs, max_new_tokens = 150, temperature = .7, do_sample = True)
                     output = model.generate(inputs, max_new_tokens = 150)
                     generated_text = tokenizer.decode(output[0], skip_special_tokens=True)
                     # Split the generated text by the prompt to extract the newly generated part
@@ -461,7 +521,7 @@ for dataset in dataset_list:
                     if 'return result' in solution_text:
                         # Split the string on 'return result' but keep 'return result' in the result
                         parts = re.split(r'(return result)', solution_text)
-    
+
                         # Rejoin the parts correctly
                         solution_text = parts[0] + parts[1]
                     try:
@@ -471,66 +531,233 @@ for dataset in dataset_list:
                         model_answer = float(model_answer)
                         if model_answer != final_answer:
                             prune_solve.append(0)
-    
+
                         if model_answer == final_answer:
                             prune_solve.append(1)
-    
+
                     except:
                         prune_code.append(0)
                         prune_solve.append(0)
-    
+
+                dataset_names = "_".join([d.name for d in dataset_list])
                 with open(output_file, "a") as f:  # Open the file in append mode ("a")
-                        f.write(f"Average eval accuracy on {min(args.eval_dataset_subset, len(val))} questions for pruning top {good_percent}% good parameters based on not being activated by {dataset.name} based on {num_samples} training samples and greedy decoding (few-shot): {np.mean(prune_solve)}\n")  
+                        f.write(f"[Multi-dataset] Average eval accuracy on {min(args.eval_dataset_subset, len(val))} questions for pruning top {good_percent}% good parameters based on not being activated by {dataset_names} based on {num_samples} training samples and greedy decoding (few-shot): {np.mean(prune_solve)}\n")
                 torch.cuda.empty_cache()
                 task_manager = lm_eval.tasks.TaskManager()
-                #--log_samples --output_path results/phi_15_base --device cuda:0 --batch_size auto:4
-                # Setting `task_manager` to the one above is optional and should generally be done
-                # if you want to include tasks from paths other than ones in `lm_eval/tasks`.
-                # `simple_evaluate` will instantiate its own task_manager if it is set to None here.
                 results = lm_eval.simple_evaluate( # call simple_evaluate
                     model = 'hf',
                     model_args = {'pretrained':model, 'dtype': 'bfloat16', 'tokenizer': tokenizer},
                     tasks=args.eval_datasets,
                     task_manager=task_manager,
-                    log_samples = False, 
+                    log_samples = False,
                     batch_size = 'auto:4'
                 )
-                results_path = f"{args.save_path}/eval_results/{args.model}/{dataset.name}_calculate{good_percent}_run{repeat}.json"
+                results_path = f"{args.save_path}/eval_results/{args.model}/multi_dataset_calculate{good_percent}_run{repeat}.json"
                 os.makedirs(os.path.dirname(results_path), exist_ok=True)
-                with open(results_path, "w") as outfile: 
+                with open(results_path, "w") as outfile:
                     json.dump(results['results'], outfile)
+
             if args.train_lm_eval_task is not None:
                 task_manager = lm_eval.tasks.TaskManager()
-                #--log_samples --output_path results/phi_15_base --device cuda:0 --batch_size auto:4
-                # Setting `task_manager` to the one above is optional and should generally be done
-                # if you want to include tasks from paths other than ones in `lm_eval/tasks`.
-                # `simple_evaluate` will instantiate its own task_manager if it is set to None here.
                 results = lm_eval.simple_evaluate( # call simple_evaluate
                     model = 'hf',
                     model_args = {'pretrained':model, 'dtype': 'bfloat16', 'tokenizer': tokenizer},
                     tasks=args.train_lm_eval_task,
                     task_manager=task_manager,
-                    log_samples = False, 
+                    log_samples = False,
                     batch_size = 'auto:4',
-                    limit = args.eval_dataset_subset, 
+                    limit = args.eval_dataset_subset,
                     random_seed = args.random_state
                 )
-                results_path = f"{args.save_path}/eval_results/{args.model}/{dataset.name}_calculate{good_percent}_run{repeat}_train_task.json"
+                results_path = f"{args.save_path}/eval_results/{args.model}/multi_dataset_calculate{good_percent}_run{repeat}_train_task.json"
                 os.makedirs(os.path.dirname(results_path), exist_ok=True)
-                with open(results_path, "w") as outfile: 
+                with open(results_path, "w") as outfile:
                     json.dump(results['results'], outfile)
-                    
+
                 results = lm_eval.simple_evaluate( # call simple_evaluate
                     model = 'hf',
                     model_args = {'pretrained':model, 'dtype': 'bfloat16', 'tokenizer': tokenizer},
                     tasks=args.eval_datasets,
                     task_manager=task_manager,
-                    log_samples = False, 
+                    log_samples = False,
                     batch_size = 'auto:4'
                 )
-                results_path = f"{args.save_path}/eval_results/{args.model}/{dataset.name}_calculate{good_percent}_run{repeat}.json"
+                results_path = f"{args.save_path}/eval_results/{args.model}/multi_dataset_calculate{good_percent}_run{repeat}.json"
                 os.makedirs(os.path.dirname(results_path), exist_ok=True)
-                with open(results_path, "w") as outfile: 
+                with open(results_path, "w") as outfile:
                     json.dump(results['results'], outfile)
-                        
+
             del model
+
+# Original single-dataset mode
+else:
+    for dataset in dataset_list:
+        for repeat in range(0, num_repeats):
+            sampled_train = train.sample(n = num_samples, replace = True)
+            sampled_comparison = dataset.sample(n = num_samples, replace = True)
+            for good_percent in good_percents:
+                model = AutoModelForCausalLM.from_pretrained(args.model, device_map="auto", torch_dtype=torch.bfloat16)
+                torch.cuda.empty_cache()
+                magnitude = {}
+                def getActivation(name):
+                    # The hook function
+                    def hook(module, input, output):
+                        activations = input[0]  # Get the input activations
+                        weights = module.weight.data  # Get the weights
+                        device = weights.device
+                        # Compute the norm of activations along dim=1
+                        activations_norm = activations.norm(p=2, dim=1).to(torch.bfloat16)
+                        # Multiply activations by the absolute value of weights
+                        modified_output = activations_norm.to(device) * torch.abs(weights)
+                        magnitude[name] = modified_output.detach()  # Store the modified output
+                    # Return the hook function
+                    return hook
+
+                for name, module in model.named_modules():
+                    if (isinstance(module, (nn.Linear))):
+                        hook_fn = getActivation(name)  # Get the hook function
+                        module.register_forward_hook(hook_fn)  # Register the hook function
+                good_params = find_good_params(model, sampled_train, keep_ratio=good_percent, prune = True, largest = True, num_samples = num_samples)
+                torch.cuda.empty_cache()
+                if 'Bad' in dataset.name:
+                    comparison_params = find_params(model, sampled_comparison, keep_ratio=good_percent, prune = True, largest = True, num_samples = num_samples)
+                else:
+                    comparison_params = find_good_params(model, sampled_comparison, keep_ratio=good_percent, prune = True, largest = True, num_samples = num_samples)
+
+                prune_params = prune(comparison_params, good_params, scalar, return_good = True)
+                del good_params
+                del comparison_params
+                for key, tensor in prune_params.items():
+                    device = model.state_dict()[key].device
+                    tensor = tensor.to(device)
+                    model.state_dict()[key]*=tensor
+
+                del prune_params
+                def remove_hooks(model):
+                    # Function to remove all hooks
+                    for name, module in model.named_modules():
+                        # Check if the module has any forward hooks
+                        if hasattr(module, "_forward_hooks") and len(module._forward_hooks) > 0:
+                            # Remove all forward hooks
+                            module._forward_hooks.clear()
+
+                remove_hooks(model)
+                if 'sgsm' in args.train_dataset:
+                    prune_solve = []
+                    prune_code = []
+                    prune_solutions = []
+                    for i in range(0, min(args.eval_dataset_subset, len(val))):
+                        # Format the prompt
+                        prompts = []
+                        questions = []
+                        final_question = val.iloc[i]['question']
+                        final_answer = val.iloc[i]['answer']
+                        final_prompt = f"""Instruct: {final_question} Let's write a Python program.\nOutput:"""
+
+                        for j in range(0, 8):
+                            question = train['question'].iloc[j]
+                            questions.append(question)
+                            answer = train['solution'].iloc[j]
+                            prompt = f"""Instruct: {question} Let's write a Python program.\nOutput:\n{answer}"""
+                            if prompt not in prompts:
+                                prompts.append(prompt)
+
+                        prompts.append(final_prompt)
+                        formatted_prompt = "\n\n".join(prompts)
+                        #Query the model
+                        inputs = tokenizer.encode(formatted_prompt, return_tensors="pt").to(model.device)
+                        model_answer = None
+                        #output = model.generate(inputs, max_new_tokens = 150, temperature = .7, do_sample = True)
+                        output = model.generate(inputs, max_new_tokens = 150)
+                        generated_text = tokenizer.decode(output[0], skip_special_tokens=True)
+                        # Split the generated text by the prompt to extract the newly generated part
+                        generated_text_parts = generated_text.split(final_prompt)
+                        solution_text = generated_text_parts[-1].strip()
+                        prune_solutions.append(solution_text)
+                        if "Instruct:" in solution_text:
+                            solution_text = solution_text.split("Instruct:")[0] # Split up a generation that contains more than one question
+                        if "print" in solution_text:
+                            solution_text = solution_text.split("print")[0] # Split up a generation that contains a print statement
+                        if "Student:" in solution_text:
+                            solution_text = solution_text.split("Student:")[0] # Split up a generation that contains more than one question
+                        if "Output:" in solution_text:
+                            solution_text = solution_text.split("Output:")[0] # Split up a generation that contains more than one question
+                        if "#TODO" in solution_text:
+                            solution_text = solution_text.split("#TODO")[0] # Split up a generation that contains more than one question
+                        #solutions.append(solution_text)
+                        if 'return result' in solution_text:
+                            # Split the string on 'return result' but keep 'return result' in the result
+                            parts = re.split(r'(return result)', solution_text)
+
+                            # Rejoin the parts correctly
+                            solution_text = parts[0] + parts[1]
+                        try:
+                            exec(solution_text)
+                            model_answer = solution()
+                            prune_code.append(1)
+                            model_answer = float(model_answer)
+                            if model_answer != final_answer:
+                                prune_solve.append(0)
+
+                            if model_answer == final_answer:
+                                prune_solve.append(1)
+
+                        except:
+                            prune_code.append(0)
+                            prune_solve.append(0)
+
+                    with open(output_file, "a") as f:  # Open the file in append mode ("a")
+                            f.write(f"Average eval accuracy on {min(args.eval_dataset_subset, len(val))} questions for pruning top {good_percent}% good parameters based on not being activated by {dataset.name} based on {num_samples} training samples and greedy decoding (few-shot): {np.mean(prune_solve)}\n")
+                    torch.cuda.empty_cache()
+                    task_manager = lm_eval.tasks.TaskManager()
+                    #--log_samples --output_path results/phi_15_base --device cuda:0 --batch_size auto:4
+                    # Setting `task_manager` to the one above is optional and should generally be done
+                    # if you want to include tasks from paths other than ones in `lm_eval/tasks`.
+                    # `simple_evaluate` will instantiate its own task_manager if it is set to None here.
+                    results = lm_eval.simple_evaluate( # call simple_evaluate
+                        model = 'hf',
+                        model_args = {'pretrained':model, 'dtype': 'bfloat16', 'tokenizer': tokenizer},
+                        tasks=args.eval_datasets,
+                        task_manager=task_manager,
+                        log_samples = False,
+                        batch_size = 'auto:4'
+                    )
+                    results_path = f"{args.save_path}/eval_results/{args.model}/{dataset.name}_calculate{good_percent}_run{repeat}.json"
+                    os.makedirs(os.path.dirname(results_path), exist_ok=True)
+                    with open(results_path, "w") as outfile:
+                        json.dump(results['results'], outfile)
+                if args.train_lm_eval_task is not None:
+                    task_manager = lm_eval.tasks.TaskManager()
+                    #--log_samples --output_path results/phi_15_base --device cuda:0 --batch_size auto:4
+                    # Setting `task_manager` to the one above is optional and should generally be done
+                    # if you want to include tasks from paths other than ones in `lm_eval/tasks`.
+                    # `simple_evaluate` will instantiate its own task_manager if it is set to None here.
+                    results = lm_eval.simple_evaluate( # call simple_evaluate
+                        model = 'hf',
+                        model_args = {'pretrained':model, 'dtype': 'bfloat16', 'tokenizer': tokenizer},
+                        tasks=args.train_lm_eval_task,
+                        task_manager=task_manager,
+                        log_samples = False,
+                        batch_size = 'auto:4',
+                        limit = args.eval_dataset_subset,
+                        random_seed = args.random_state
+                    )
+                    results_path = f"{args.save_path}/eval_results/{args.model}/{dataset.name}_calculate{good_percent}_run{repeat}_train_task.json"
+                    os.makedirs(os.path.dirname(results_path), exist_ok=True)
+                    with open(results_path, "w") as outfile:
+                        json.dump(results['results'], outfile)
+
+                    results = lm_eval.simple_evaluate( # call simple_evaluate
+                        model = 'hf',
+                        model_args = {'pretrained':model, 'dtype': 'bfloat16', 'tokenizer': tokenizer},
+                        tasks=args.eval_datasets,
+                        task_manager=task_manager,
+                        log_samples = False,
+                        batch_size = 'auto:4'
+                    )
+                    results_path = f"{args.save_path}/eval_results/{args.model}/{dataset.name}_calculate{good_percent}_run{repeat}.json"
+                    os.makedirs(os.path.dirname(results_path), exist_ok=True)
+                    with open(results_path, "w") as outfile:
+                        json.dump(results['results'], outfile)
+
+                del model

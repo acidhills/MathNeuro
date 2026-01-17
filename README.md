@@ -16,11 +16,18 @@ After installing Python>=3.10 and PyTorch (follow instructions [here](https://py
 pip install -U -r requirements.txt
 ```
 
-# Running MathNeuro Pruning Experiments 
-To run MathNeuro for identifying and pruning math-specific parameters, you will need to run the MathNeuro.py file. Here is an example of how to conduct the GSM8K pruning experiment for Llama 3.2 1B IT: 
+# Running MathNeuro Pruning Experiments
+To run MathNeuro for identifying and pruning math-specific parameters, you will need to run the MathNeuro.py file. Here is an example of how to conduct the GSM8K pruning experiment for Llama 3.2 1B IT:
 ```bash
 python MathNeuro.py --model meta-llama/Llama-3.2-1B-Instruct --save_path /results_path --train_dataset data/gsm8k.csv --eval_datasets race mmlu --calibration_datasets data/race.csv data/mmlu.csv --eval_dataset_subset 200 --calibration_dataset_names Race MMLU --train_lm_eval_task gsm8k_cot --pre_train_eval
 ```
+
+# Running MathNeuro in Multi-Dataset Mode
+To run MathNeuro with combined processing of all calibration datasets (preserving neurons important for ANY anchor dataset while pruning math-specific neurons), add the `--multi_dataset_mode` flag:
+```bash
+python MathNeuro.py --model meta-llama/Llama-3.2-1B-Instruct --save_path /results_path --train_dataset data/gsm8k.csv --eval_datasets race mmlu --calibration_datasets data/race.csv data/mmlu.csv --eval_dataset_subset 200 --calibration_dataset_names Race MMLU --train_lm_eval_task gsm8k_cot --pre_train_eval --multi_dataset_mode
+```
+See [MULTI_DATASET_MODE.md](MULTI_DATASET_MODE.md) for detailed documentation.
 # Running MathNeuro Scaling Experiments 
 To run MathNeuro for identifying and scaling math-specific parameters, you will need to run the MathNeuro.py file specifying your desired scalar. Here is an example of how to conduct the GSM8K scaling experiment for Llama 3.2 1B IT using a scalar of 1.1: 
 ```bash
